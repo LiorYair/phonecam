@@ -6,10 +6,23 @@
 //! one waits for `{"approve": true}` (or `false`) on stdin.
 
 use std::io::BufRead;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use phonecam_core::Engine;
 use serde_json::Value;
+
+static CONSOLE_ENGINE: OnceLock<Engine> = OnceLock::new();
+
+unsafe extern "system" fn console_shutdown(signal: u32) -> windows::Win32::Foundation::BOOL {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT};
+    if matches!(signal, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT) {
+        if let Some(engine) = CONSOLE_ENGINE.get() {
+            engine.shutdown();
+        }
+    }
+    // Continue to the default Windows handler after best-effort cleanup.
+    windows::Win32::Foundation::BOOL(0)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -40,8 +53,18 @@ fn main() {
     if args.iter().any(|a| a == "--test") {
         engine.set_test_pattern(true);
     }
+    let _ = CONSOLE_ENGINE.set(engine.clone());
+    // Windows invokes this on a dedicated thread; the engine's shutdown is
+    // synchronized with the background ADB monitor.
+    if let Err(error) = unsafe { windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_shutdown), true) } {
+        eprintln!("Could not install USB cleanup handler: {error}");
+    }
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         match serde_json::from_str::<Value>(&line) {
+            Ok(v) if v.get("quit").and_then(Value::as_bool) == Some(true) => {
+                engine.shutdown();
+                return;
+            }
             Ok(v) if v.get("approve").is_some() => engine.approve(v["approve"].as_bool() == Some(true)),
             Ok(_) => {
                 engine.send_control(&line);

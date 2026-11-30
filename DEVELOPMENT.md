@@ -103,6 +103,8 @@ cargo build --release --manifest-path server\Cargo.toml   # CLI receiver
 | Command | Covers |
 |:--|:--|
 | `cargo test --release --manifest-path server\Cargo.toml` | Protocol parsing, address parsing, NV12 rotation (incl. 1080p round trip), parameter-set detection, pairing code |
+| `cargo test --locked --manifest-path desktop\src-tauri\Cargo.toml` | UI event snapshots and session resets (build virtual camera DLL first) |
+| `cd desktop; npm test` (Node 24+) | Preview packets, startup event ordering, UTF-8 sources |
 | `android\gradlew.bat -p android testDebugUnitTest` | Rotation from the camera transform and device angle |
 | `tests\native.bat` | 1000 COM lifetime cycles, format validation, NV12 scaling/letterbox and NV12→RGB conversion |
 | `python tests\probe.py HOST 10 out.h264 --set '{"fps":60}'` | Live stream against a paired phone: frame pacing, arrival jitter, bitrate |

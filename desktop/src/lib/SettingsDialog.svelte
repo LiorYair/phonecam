@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { Copy, Link, MonitorPlay, RefreshCw, ShieldCheck, Smartphone, Trash2, X } from "@lucide/svelte";
+  import { Cable, Copy, Link, MonitorPlay, RefreshCw, ShieldCheck, Smartphone, Trash2, X } from "@lucide/svelte";
   import { onMount } from "svelte";
   import { engine } from "./engine.svelte";
 
@@ -96,6 +96,14 @@
     </section>
 
     <section>
+      <h3><Cable size={15} /> Connect with a USB cable</h3>
+      <p class="usb-message" role="status">{engine.usb.message ?? `USB: ${engine.usb.state}`}</p>
+      <p class="faint">Open PhoneCam on your phone and connect a data cable. Enable Developer options by tapping Build number seven times, turn on USB debugging, then accept this PC on the phone.</p>
+      <p class="faint">Install Android SDK Platform-Tools if ADB is missing. Automatic mode prefers USB and retries after unplugging or reconnecting. No port forwarding commands are needed.</p>
+      <button class="primary" onclick={async () => { try { await engine.connect(null); message = "Automatic connection enabled; looking for USB first."; } catch (e) { message = String(e); } }}>Connect automatically (USB first)</button>
+    </section>
+
+    <section>
       <h3><Link size={15} /> Connect by address</h3>
       <p class="faint">Only needed if automatic search can't find the phone. The address is shown in the phone's settings.</p>
       <div class="inline">
@@ -118,7 +126,7 @@
       </div>
     </section>
 
-    {#if message}<p class="message">{message}</p>{/if}
+    <p class="message" role="status">{message ?? ""}</p>
 
     <footer>
       PhoneCam 2.0 · this PC is <b>{engine.pcName}</b> · free &amp; open source (MIT)
@@ -127,6 +135,9 @@
 </div>
 
 <style>
+  .usb-message { height: 42px; overflow: auto; font-size: 13px; }
+  .message { min-height: 40px; }
+  .dialog { scrollbar-gutter: stable; }
   .backdrop {
     position: fixed;
     inset: 0;

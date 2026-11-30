@@ -2,6 +2,37 @@
 
 [← Back to README](README.md)
 
+## Windows USB / preview fork verification — November 30, 2026
+
+Base: upstream `563daa5db6fdba400041f6c2753dfd5505933187`. Branch: `fix/windows-usb-preview-controls` in `LiorYair/phonecam`.
+
+### Automated checks in this change
+
+| Check | Result |
+|:--|:--|
+| `cargo test --locked --manifest-path server/Cargo.toml` | 19 passed: ADB parser/selection/ownership/reprobe/failures, real subprocess timeout, H.264/HEVC keyframe CSD, existing protocol/TLS and NV12 tests |
+| `cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml` | 2 passed: event snapshot retention and clearing old session state |
+| `cd desktop; npm test` (Node 24) | 4 passed: preview packets, event sequence/startup races, UTF-8 sources |
+| `npm run check` | 0 errors, 0 warnings |
+| `npm run build` | Passed |
+| `vcam/build.bat`, `tests/native.bat` | DLL built; 1,000 COM lifetime/format/validation/unload cycles passed |
+| `cargo build --locked --release --manifest-path desktop/src-tauri/Cargo.toml` | Windows production executable compiled |
+
+Chromium browser checks used mocked Tauri events, not a phone: unauthorized USB instructions, automatic-connect invoking `{address: null}`, controls appearing with HELLO and recovering after disconnect, queued controls cancelled on disconnect, failed control sends displayed, and missing WebCodecs displayed after a keyframe. At 980×640 after fonts loaded, the preview stayed at 586×466 across checked reconnect/error states; opening/closing Settings at 1180×760 preserved its 786×586 rectangle. Test tabs were closed after each check.
+
+The preview fix is supported by source and byte-level regression tests: native decoding added CONFIG codec setup bytes to keyframes, while the old WebCodecs route omitted them. Both routes now share preparation. This does **not** establish that the user's black preview had only this cause. RTSS injection and HEVC/WebView2 support remain possible runtime causes. Controls recovery fixes retained event history, startup ordering and stale state; individual controls still depend on phone capabilities.
+
+### Not verified / follow-up
+
+- No physical phone, USB cable, Samsung camera, OBS capture or real WebView2 playback was exercised. Test initial authorization, revoke/reauthorize, unplug/replug, Wi-Fi fallback/return to USB, and manual address pins on the actual setup.
+- Confirm H.264/HEVC preview after hide/show, lens/resolution changes, and RTSS exclusion where applicable. Compare OBS and preview orientation separately; upstream issue #2 is not claimed fixed.
+- CLI console-close cleanup is best effort. Forced termination/crashes can leave an ADB forward until ADB/device restart; normal desktop Exit removes the app-owned rule. ADB is not bundled.
+- Architecture graph refresh was attempted with `scripts/graft-build.ps1 -NoPrune`; Docker Desktop's Linux engine was unavailable. No generated graph was published.
+- `npm audit` reports two pre-existing high-severity dependency findings (`vite` and `source-map-js`). Dependency versions were not changed by this fix.
+- No Android source was changed, and the APK was not rebuilt.
+
+## Historical upstream hardware report (not rerun for this fork)
+
 **Date:** September 23, 2026
 **Phone:** Nothing Phone (1) (A063), Snapdragon 778G+, Android 15
 **PC:** Windows 11 x64, NVIDIA GPU

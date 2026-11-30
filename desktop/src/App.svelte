@@ -59,7 +59,7 @@
   });
 
   const live = $derived(engine.phase === "live");
-  const viaUsb = $derived(engine.address?.startsWith("127.0.0.1") ?? false);
+  const viaUsb = $derived(engine.transport === "usb");
   const streamLabel = $derived(
     engine.settings ? `${modeLabel(engine.settings)} · ${engine.settings.codec === "HEVC" ? "HEVC" : "H.264"}` : "",
   );
@@ -87,6 +87,9 @@
         {/if}
       </div>
       <div class="spacer"></div>
+      <button class="ghost usb-status" onclick={() => (settingsOpen = true)} title={engine.usb.message ?? "USB connection settings"}>
+        <Cable size={16} /><span>USB: {viaUsb && live ? "connected" : engine.usb.state}</span>
+      </button>
       {#if engine.listening?.address}
         <span class="pc-address" title="Type this in PhoneCam on the phone: Settings → Connect to PC">
           <Smartphone size={14} /> <span class="wide-only">Phone connects to</span> <b>{engine.listening.address}</b>
@@ -119,7 +122,7 @@
       {#if live}
         <div class="overlay top">
           <span class="tag">{streamLabel}</span>
-          <span class="tag">{viaUsb ? "USB" : "Wi-Fi"} · encrypted</span>
+          <span class="tag">{viaUsb ? "USB" : engine.address?.startsWith("127.") ? "Local" : "Wi-Fi"} · encrypted</span>
         </div>
         {#if engine.phoneError || engine.throttled || engine.thermal >= 2}
           <div class="banner" class:bad={!!engine.phoneError}>
@@ -219,12 +222,14 @@
   </main>
 
   <aside class="side">
+    <p class="control-error" role="status">{engine.controlError ?? ""}</p>
     {#if live && engine.settings && engine.lens}
       <CameraPanel />
     {:else}
       <div class="side-empty">
         <Smartphone size={28} />
-        <p>Camera controls appear when your phone is connected.</p>
+        <p>{live ? "Connected, but camera capabilities have not arrived. Reconnect to request them again." : "Camera controls appear when your phone is connected."}</p>
+        {#if live}<button class="ghost" onclick={() => engine.reconnect()}>Reconnect</button>{/if}
       </div>
     {/if}
   </aside>
@@ -235,6 +240,8 @@
 {/if}
 
 <style>
+  .usb-status { flex-shrink: 0; width: 146px; justify-content: flex-start; }
+  .control-error { height: 44px; flex-shrink: 0; margin: 0; font-size: 12px; color: var(--dim); overflow: auto; }
   .app {
     height: 100vh;
     display: grid;
@@ -513,6 +520,7 @@
   }
   /* Narrow windows: icon-only buttons so the top bar fits beside the side panel. */
   @media (max-width: 1280px) {
+    .pc-address { display: none; }
     .btn-label {
       display: none;
     }
@@ -600,6 +608,9 @@
     color: var(--ok);
   }
   .side {
+    display: grid;
+    grid-template-rows: 44px minmax(0, 1fr);
+    overflow: hidden;
     background: var(--panel);
     border-left: 1px solid var(--line);
     min-height: 0;

@@ -7,5 +7,6 @@ pub mod identity;
 pub mod nv12;
 pub mod proto;
 pub mod shm;
+pub mod usb;
 
 pub use engine::{Engine, EventSink, VideoPacket, VideoSink};

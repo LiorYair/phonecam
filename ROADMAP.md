@@ -20,7 +20,7 @@
 
 - [ ] Media Foundation virtual camera (Windows 11) for apps that only use Media Foundation (Windows Camera, Discord, Zoom, Teams): see the [plan](docs/plans/media-foundation-camera.md)
 - [ ] Microphone streaming
-- [ ] One-click USB mode (`adb forward`, tethering as fallback): see the [plan](docs/plans/usb-connection.md)
+- [ ] One-click USB mode: implemented in this fork; physical unplug/replug and Wi-Fi handoff acceptance checks remain. See the [plan](docs/plans/usb-connection.md) and [verification](TEST_REPORT.md).
 - [ ] Real 60 fps on Samsung Exynos phones: constrained high-speed sessions never deliver frames on a Galaxy S21+ (all lenses), so those modes are detected and hidden. Find the session setup Samsung's HAL accepts
 - [ ] Rotation and scaling on the GPU on the PC side
 - [ ] Custom white balance in Kelvin
