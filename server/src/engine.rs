@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{decoder, identity, nv12, proto, shm};
+use crate::{decoder, identity, nv12, proto, shm, usb};
 
 /// Everything the engine reports, as JSON objects with an `event` field.
 pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
@@ -46,6 +46,13 @@ struct Shared {
     shm: Mutex<shm::Shm>,
     /// Set while an unknown phone that dialled in waits for the user's answer.
     approval: Mutex<Option<SyncSender<bool>>>,
+    usb: Mutex<usb::UsbBackend>,
+    usb_connected: AtomicBool,
+    shutdown: AtomicBool,
+    usb_probe: Mutex<usb::Probe>,
+    connecting: AtomicBool,
+    usb_retry_after: Mutex<Instant>,
+    usb_candidate: Mutex<Option<(String, proto::Connection)>>,
 }
 
 impl Shared {
@@ -80,6 +87,13 @@ impl Engine {
             target: Mutex::new(address),
             shm: Mutex::new(shm),
             approval: Mutex::new(None),
+            usb: Mutex::new(usb::UsbBackend::new()),
+            usb_connected: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            usb_probe: Mutex::new(usb::Probe { state: usb::State::Searching, message: None, address: None }),
+            connecting: AtomicBool::new(false),
+            usb_retry_after: Mutex::new(Instant::now()),
+            usb_candidate: Mutex::new(None),
         });
         shared.emit(json!({ "event": "identity", "name": identity::computer_name(), "fingerprint": identity.fingerprint }));
 
@@ -117,12 +131,18 @@ impl Engine {
             let shared = shared.clone();
             thread::Builder::new().name("phonecam-test".into()).spawn(move || test_pattern_loop(shared)).unwrap();
         }
+        let monitor_tls = tls.clone();
         {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("phonecam-net".into())
                 .spawn(move || connection_loop(shared, identity, tls, tx, skip, dialled))
                 .unwrap();
+        }
+        {
+            let shared = shared.clone();
+            let pc_name = identity::computer_name();
+            thread::Builder::new().name("phonecam-usb-monitor".into()).spawn(move || usb_monitor_loop(shared, monitor_tls, pc_name)).unwrap();
         }
         Ok(Self { shared })
     }
@@ -137,7 +157,10 @@ impl Engine {
 
     /// Switches to another phone address, or back to automatic search.
     pub fn connect_to(&self, address: Option<String>) {
-        *self.shared.target.lock().unwrap() = address;
+        {
+            let mut target = self.shared.target.lock().unwrap();
+            *target = address;
+        }
         if let Some(sender) = self.shared.control.lock().unwrap().as_ref() {
             sender.send(DISCONNECT, &[]);
         }
@@ -148,6 +171,14 @@ impl Engine {
         if let Some(sender) = self.shared.control.lock().unwrap().as_ref() {
             sender.send(DISCONNECT, &[]);
         }
+    }
+
+    /// Stops USB monitoring and removes the owned ADB forward. Call during app shutdown.
+    pub fn shutdown(&self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        if let Some(sender) = self.shared.control.lock().unwrap().as_ref() { sender.send(DISCONNECT, &[]); }
+        self.shared.usb_candidate.lock().unwrap().take();
+        self.shared.usb.lock().unwrap().clear();
     }
 
     /// Answers an `approve` event: lets a new phone that dialled in use the camera, or not.
@@ -182,35 +213,131 @@ fn connection_loop(
     let pc_name = identity::computer_name();
     let mut waiting = None;
     loop {
-        // A phone that dialled in wins over searching for one.
-        let result = match waiting.take().or_else(|| next_dialled(&dialled, Duration::ZERO)) {
+        if shared.shutdown.load(Ordering::SeqCst) { return; }
+        // A validated cable connection wins over incoming Wi-Fi. Explicit
+        // address changes win over both, including changes during discovery.
+        let pinned = shared.target.lock().unwrap().clone();
+        let candidate = if pinned.is_none() { take_usb_candidate(&shared) } else { None };
+        let result = if let Some((address, conn)) = candidate {
+            waiting.take(); // An incoming socket must not wait through a USB session.
+            receive(conn, &address, false, "usb", None, &shared, &me, &tx, &skip)
+        } else { match if pinned.is_none() { waiting.take().or_else(|| next_dialled(&dialled, Duration::ZERO)) } else { None } {
             Some((sock, from)) => {
                 let from = from.to_string();
                 shared.emit(json!({ "event": "connecting", "address": from, "incoming": true }));
                 shared.status(&format!("Phone at {from} is connecting…"));
+                shared.connecting.store(true, Ordering::SeqCst);
                 proto::Connection::over(sock, tls.clone(), &pc_name)
-                    .and_then(|conn| receive(conn, &from, true, &shared, &me, &tx, &skip))
+                    .and_then(|conn| receive(conn, &from, true, "wifi", None, &shared, &me, &tx, &skip))
             }
             None => {
+                let discovered = pinned.or_else(|| find_phone(&shared));
                 let pinned = shared.target.lock().unwrap().clone();
-                match pinned.or_else(|| find_phone(&shared)) {
+                let candidate = if pinned.is_none() { take_usb_candidate(&shared) } else { None };
+                // Discovery may complete just after USB was validated.
+                let address = candidate.as_ref().map(|(address, _)| address.clone()).or_else(|| pinned.clone()).or(discovered);
+                match address {
                     Some(t) => {
-                        shared.emit(json!({ "event": "connecting", "address": t }));
+                        let transport = if pinned.is_some() {
+                            if t.parse::<SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false) { "local" } else { "wifi" }
+                        } else if t.parse::<SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false) { "usb" } else { "wifi" };
+                        shared.emit(json!({ "event": "connecting", "address": t, "transport": transport }));
                         shared.status(&format!("Connecting to {t}…"));
-                        proto::Connection::open(&t, tls.clone(), &pc_name)
-                            .and_then(|conn| receive(conn, &t, false, &shared, &me, &tx, &skip))
+                        shared.connecting.store(true, Ordering::SeqCst);
+                        let opened = match candidate {
+                            Some((candidate_address, conn)) => Ok((conn, candidate_address, "usb")),
+                            None => proto::Connection::open(&t, tls.clone(), &pc_name).map(|conn| (conn, t.clone(), transport)),
+                        };
+                        opened.and_then(|(conn, address, transport)| receive(conn, &address, false, transport, pinned.as_deref(), &shared, &me, &tx, &skip))
                     }
                     None => Err("Phone not found. Open PhoneCam on the phone and connect it to this PC.".into()),
                 }
             }
-        };
+        }};
+        shared.connecting.store(false, Ordering::SeqCst);
         *shared.control.lock().unwrap() = None;
+        shared.usb_connected.store(false, Ordering::SeqCst);
+        // A failed/ended USB session must not leave a stale "ready" address
+        // starving Wi-Fi while the monitor retries the cable.
+        if shared.usb_candidate.lock().unwrap().is_none() {
+            *shared.usb_probe.lock().unwrap() = usb::Probe { state: usb::State::Searching, message: None, address: None };
+        }
         let error = result.err().unwrap_or_else(|| "Disconnected".into());
         let _ = tx.send(Job::Lost);
         shared.emit(json!({ "event": "disconnected", "reason": error }));
         shared.status(&format!("Reconnecting: {error}"));
         waiting = next_dialled(&dialled, Duration::from_millis(800));
     }
+}
+
+/// While an automatic Wi-Fi connection is live, watch for a cable and switch
+/// the existing receive loop over to its serial-targeted ADB forward.
+fn usb_monitor_loop(shared: Arc<Shared>, tls: Arc<rustls::ClientConfig>, pc_name: String) {
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst) { return; }
+        thread::sleep(Duration::from_millis(1500));
+        if shared.shutdown.load(Ordering::SeqCst) { return; }
+        let pinned = shared.target.lock().unwrap().clone();
+        if let Some(address) = pinned {
+            shared.usb_candidate.lock().unwrap().take();
+            let is_loopback = address.parse::<SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false);
+            if !is_loopback { shared.usb.lock().unwrap().clear(); }
+            continue;
+        }
+        if shared.usb_candidate.lock().unwrap().is_some() {
+            // Wi-Fi may have finished its handshake after the candidate was
+            // published, when no control sender existed yet. Retry the handoff.
+            if !shared.usb_connected.load(Ordering::SeqCst) {
+                if let Some(sender) = shared.control.lock().unwrap().as_ref() { sender.send(DISCONNECT, &[]); }
+            }
+            continue;
+        }
+        if shared.usb_connected.load(Ordering::SeqCst) || shared.connecting.load(Ordering::SeqCst) { continue; }
+        if Instant::now() < *shared.usb_retry_after.lock().unwrap() { continue; }
+        let mut probe = {
+            let mut backend = shared.usb.lock().unwrap();
+            if shared.shutdown.load(Ordering::SeqCst) { return; }
+            backend.probe()
+        };
+        if probe.state == usb::State::Ready {
+            let candidate = probe.address.as_deref().and_then(|a| proto::Connection::open(a, tls.clone(), &pc_name).ok().map(|conn| (a.to_string(), conn)));
+            if let Some(candidate) = candidate {
+                let target = shared.target.lock().unwrap();
+                if target.is_some() || shared.shutdown.load(Ordering::SeqCst) {
+                    drop(target);
+                    drop(candidate);
+                    shared.usb.lock().unwrap().clear();
+                    continue;
+                }
+                let mut slot = shared.usb_candidate.lock().unwrap();
+                if shared.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                *slot = Some(candidate);
+                *shared.usb_retry_after.lock().unwrap() = Instant::now();
+            } else {
+                shared.usb.lock().unwrap().clear();
+                *shared.usb_retry_after.lock().unwrap() = Instant::now() + Duration::from_secs(5);
+                probe = usb::Probe { state: usb::State::Searching, message: Some("PhoneCam is not responding over USB; trying Wi-Fi".into()), address: None };
+            }
+        }
+        let changed = {
+            let mut cached = shared.usb_probe.lock().unwrap();
+            if *cached != probe { *cached = probe.clone(); true } else { false }
+        };
+        if changed { emit_usb_probe(&shared, &probe); }
+        if probe.state == usb::State::Ready {
+            if let Some(sender) = shared.control.lock().unwrap().as_ref() { sender.send(DISCONNECT, &[]); }
+        }
+    }
+}
+
+fn take_usb_candidate(shared: &Shared) -> Option<(String, proto::Connection)> {
+    let mut candidate = shared.usb_candidate.lock().unwrap();
+    if candidate.is_some() {
+        shared.connecting.store(true, Ordering::SeqCst);
+    }
+    candidate.take()
 }
 
 /// The next phone that dialled in within `wait`. The phone abandons a TLS
@@ -233,23 +360,30 @@ fn find_phone(shared: &Shared) -> Option<String> {
     shared.status("Searching for your phone…");
     let known = identity::phones();
     let found = proto::discover(Duration::from_millis(800));
-    for f in &found {
-        shared.emit(json!({ "event": "found", "address": f.address, "model": f.model }));
-    }
-    if let Some(f) = found.iter().find(|f| known.iter().any(|k| k.fingerprint.starts_with(&f.fingerprint_prefix))) {
-        return Some(f.address.clone());
-    }
-    for last in known.iter().filter(|k| !k.address.is_empty()) {
+    for f in &found { shared.emit(json!({ "event": "found", "address": f.address, "model": f.model })); }
+    if let Some(f) = found.iter().find(|f| known.iter().any(|k| k.fingerprint.starts_with(&f.fingerprint_prefix))) { return Some(f.address.clone()); }
+    for last in known.iter().filter(|k| !k.address.is_empty() && !k.address.parse::<SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false)) {
         if let Ok(addr) = last.address.parse() {
-            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
-                return Some(last.address.clone());
-            }
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() { return Some(last.address.clone()); }
         }
     }
-    if let Some(f) = found.first() {
-        return Some(f.address.clone());
-    }
+    if let Some(f) = found.first() { return Some(f.address.clone()); }
     proto::scan_subnet(proto::DEFAULT_PORT).into_iter().next()
+}
+
+fn emit_usb_probe(shared: &Shared, probe: &usb::Probe) {
+    let state = match probe.state {
+        usb::State::Missing => "missing",
+        usb::State::Searching => "searching",
+        usb::State::Unauthorized => "unauthorized",
+        usb::State::Offline => "offline",
+        usb::State::Ready => "ready",
+        usb::State::Error => "error",
+    };
+    let mut event = json!({ "event": "usb", "state": state });
+    if let Some(message) = &probe.message { event["message"] = json!(message); }
+    if let Some(address) = &probe.address { event["address"] = json!(address); }
+    shared.emit(event);
 }
 
 /// `dialled_in`: the phone opened the connection, so `address` is only where
@@ -258,11 +392,16 @@ fn receive(
     mut conn: proto::Connection,
     address: &str,
     dialled_in: bool,
+    transport: &str,
+    expected_target: Option<&str>,
     shared: &Shared,
     me: &identity::Identity,
     tx: &SyncSender<Job>,
     skip: &AtomicBool,
 ) -> Result<(), String> {
+    if shared.target.lock().unwrap().as_deref() != expected_target {
+        return Err("Connection target changed".into());
+    }
     let phone_fp = conn.phone_fingerprint.clone();
     let known = identity::phones().into_iter().find(|p| p.fingerprint == phone_fp);
     let expected = identity::verification_code(&me.fingerprint, &phone_fp);
@@ -299,11 +438,20 @@ fn receive(
             return Err(format!("{name} was not allowed on this PC"));
         }
     }
-    *shared.control.lock().unwrap() = Some(conn.sender());
-    shared.emit(json!({ "event": "connected", "address": address, "fingerprint": phone_fp, "incoming": dialled_in }));
+    {
+        let target = shared.target.lock().unwrap();
+        if target.as_deref() != expected_target || shared.shutdown.load(Ordering::SeqCst) {
+            return Err("Connection target changed".into());
+        }
+        *shared.control.lock().unwrap() = Some(conn.sender());
+    }
+    shared.usb_connected.store(transport == "usb", Ordering::SeqCst);
+    shared.connecting.store(false, Ordering::SeqCst);
+    shared.emit(json!({ "event": "connected", "address": address, "fingerprint": phone_fp, "incoming": dialled_in, "transport": transport }));
     // Where the PC can reach the phone; a dialled-in phone keeps the last one that worked.
-    let reach = if dialled_in { known.map(|p| p.address).unwrap_or_default() } else { address.to_string() };
+    let reach = if dialled_in || transport == "usb" { known.map(|p| p.address).unwrap_or_default() } else { address.to_string() };
     let mut pending = Some(first);
+    let mut current_config: Option<proto::Config> = None;
     loop {
         let message = match pending.take() {
             Some(m) => m,
@@ -318,7 +466,8 @@ fn receive(
                         // A dialled-in phone reports its own address (newer apps), so
                         // the PC can also reach it later on a network they share.
                         let own = v.get("address").and_then(Value::as_str).and_then(|a| proto::parse_address(a).ok());
-                        let address = if dialled_in { own.unwrap_or_else(|| reach.clone()) } else { reach.clone() };
+                        let address = if dialled_in || transport == "usb" { own.unwrap_or_else(|| reach.clone()) } else { reach.clone() };
+                        let address = if address.parse::<SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false) { String::new() } else { address };
                         identity::remember(&identity::Phone { fingerprint: phone_fp.clone(), name, address });
                     }
                     shared.emit(json!({ "event": kind, "data": v }));
@@ -326,6 +475,7 @@ fn receive(
             }
             proto::Message::Config(c) => {
                 skip.store(false, Ordering::SeqCst);
+                current_config = Some(c.clone());
                 if let Some(video) = &shared.video {
                     video(VideoPacket::Config { codec: c.codec, width: c.width, height: c.height, fps: c.fps });
                 }
@@ -339,7 +489,8 @@ fn receive(
                     skip.store(false, Ordering::SeqCst);
                 }
                 if let (Some(video), true) = (&shared.video, shared.preview.load(Ordering::Relaxed)) {
-                    video(VideoPacket::Frame { key: f.key, pts_us: f.pts_us, rotation: f.rotation, data: Arc::new(f.data.clone()) });
+                    let data = current_config.as_ref().map(|c| prepare_access_unit(&f.data, f.key, c)).unwrap_or_else(|| f.data.clone());
+                    video(VideoPacket::Frame { key: f.key, pts_us: f.pts_us, rotation: f.rotation, data: Arc::new(data) });
                 }
                 // A full queue means decoding fell behind: skip to the next key
                 // frame rather than show ever older video.
@@ -395,11 +546,7 @@ fn decode_loop(rx: Receiver<Job>, shared: Arc<Shared>, skip: Arc<AtomicBool>) {
             Job::Frame(f) => {
                 let (Some(d), Some(c)) = (decoder.as_mut(), config.as_ref()) else { continue };
                 let started = Instant::now();
-                let mut input = Vec::with_capacity(c.csd.len() + f.data.len());
-                if f.key && !starts_with_parameter_sets(&f.data, c.codec) {
-                    input.extend_from_slice(&c.csd);
-                }
-                input.extend_from_slice(&f.data);
+                let input = prepare_access_unit(&f.data, f.key, c);
                 match d.decode(&input, f.pts_us) {
                     Ok(pictures) => {
                         for p in pictures {
@@ -476,6 +623,13 @@ fn starts_with_parameter_sets(au: &[u8], codec: proto::Codec) -> bool {
     }
 }
 
+fn prepare_access_unit(data: &[u8], key: bool, config: &proto::Config) -> Vec<u8> {
+    let mut output = Vec::with_capacity(config.csd.len() + data.len());
+    if key && !starts_with_parameter_sets(data, config.codec) { output.extend_from_slice(&config.csd); }
+    output.extend_from_slice(data);
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +639,24 @@ mod tests {
         assert!(starts_with_parameter_sets(&[0, 0, 0, 1, 0x67, 1], proto::Codec::H264));
         assert!(!starts_with_parameter_sets(&[0, 0, 0, 1, 0x65, 1], proto::Codec::H264));
         assert!(starts_with_parameter_sets(&[0, 0, 1, 0x40, 1], proto::Codec::Hevc));
+    }
+
+    fn config(codec: proto::Codec, csd: &[u8]) -> proto::Config {
+        proto::Config { codec, width: 1280, height: 720, fps: 30, csd: csd.to_vec() }
+    }
+
+    #[test]
+    fn keyframes_get_csd_for_both_codecs_but_existing_sets_are_not_duplicated() {
+        let h264_csd = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2];
+        let h264_key = [0, 0, 0, 1, 0x65, 3];
+        assert_eq!(prepare_access_unit(&h264_key, true, &config(proto::Codec::H264, &h264_csd)), [&h264_csd[..], &h264_key[..]].concat());
+        let h264_with_sets = [&h264_csd[..], &h264_key[..]].concat();
+        assert_eq!(prepare_access_unit(&h264_with_sets, true, &config(proto::Codec::H264, &h264_csd)), h264_with_sets);
+
+        let hevc_csd = [0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 2];
+        let hevc_key = [0, 0, 0, 1, 0x26, 3];
+        assert_eq!(prepare_access_unit(&hevc_key, true, &config(proto::Codec::Hevc, &hevc_csd)), [&hevc_csd[..], &hevc_key[..]].concat());
+        let hevc_with_sets = [&hevc_csd[..], &hevc_key[..]].concat();
+        assert_eq!(prepare_access_unit(&hevc_with_sets, true, &config(proto::Codec::Hevc, &hevc_csd)), hevc_with_sets);
     }
 }

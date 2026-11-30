@@ -40,7 +40,7 @@ Most phone-as-webcam apps are "free" until you want what matters: HD video, no w
 
 - 🎥 **Virtual camera for every app**: appears as **PhoneCam** in OBS, Discord, Zoom, Teams and browsers (NV12 or RGB32, up to 4K, landscape or portrait)
 - ⚡ **Smooth by design**: hardware encoding on the phone, GPU decoding on the PC (~5 ms per frame), frames delivered the moment they arrive, phone timestamps passed on so OBS can smooth Wi-Fi jitter
-- 📶 **Automatic connection**: open the app on the phone and the PC finds it over Wi-Fi or USB, no addresses or codes
+- 📶 **Automatic connection**: open the app on the phone and the PC finds it over Wi-Fi or USB. USB requires installed Android Platform-Tools, USB debugging, and authorization on the phone.
 - 🖥 **Desktop app** with a live preview, every camera control, stream stats, and a tray icon that keeps the camera running
 - 🌡 **Overheat protection**: if the phone gets hot, PhoneCam steps down to 1080p30 before the system shuts the camera off, and reopens the camera automatically if it ever is lost
 - 🌙 **Screen-off mode** on the phone to save battery during long recordings
@@ -54,7 +54,7 @@ Most phone-as-webcam apps are "free" until you want what matters: HD video, no w
 |:-:|:--|:--|
 | 1 | 📱 Phone | Install `PhoneCam.apk` (Android 10+) and open it. Allow camera access. It goes live right away. |
 | 2 | 💻 PC | Run `PhoneCam.exe`. No installer, no drivers. |
-| 3 | 📶 Network | Keep the phone and the PC on the same Wi-Fi, or plug the phone in over USB (with USB debugging on). |
+| 3 | 📶 Network | Keep the phone and the PC on the same Wi-Fi, or use the USB setup below. |
 | 4 | 📱 Phone | **First time only:** the phone asks *"Connect to this PC?"* and shows a six-digit code. Check that the PC shows the same code and tap **Allow**. |
 | 5 | 🎬 App | Pick the **PhoneCam** camera in OBS, Discord, Zoom or your browser. |
 
@@ -62,6 +62,18 @@ Next time: open PhoneCam on the phone, and that's it. The PC reconnects by itsel
 
 > [!TIP]
 > Prebuilt `PhoneCam.exe` and `PhoneCam.apk` are published on the Releases page. To build them yourself, see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+## Connect with a cable
+
+1. Install [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools). PhoneCam looks beside its executable (including a `platform-tools` subfolder), in `%LOCALAPPDATA%\Android\Sdk\platform-tools`, then on `PATH`. This fork does not redistribute ADB.
+2. Enable Developer options on the phone (tap **Build number** seven times), enable **USB debugging**, and connect a data-capable cable. Accept the debugging authorization prompt.
+3. Open PhoneCam on both devices. In desktop Settings, **Connect automatically (USB first)** clears any manually pinned address. PhoneCam manages its own dynamically allocated forwarding port; no `adb forward` command is required.
+
+The USB status shows missing ADB/device, authorization, offline, search, readiness, or errors. A live **USB · encrypted** label means the app is using its managed USB connection. An explicitly entered loopback address is labeled **Local**, because an address alone cannot prove USB transport. Multiple USB phones require disconnecting the extras.
+
+Automatic mode retries after cable loss and searches Wi-Fi when USB is unavailable. Keep the phone app open. Manual addresses remain pinned until automatic mode is selected. USB tethering is an optional manual network alternative; it can route PC internet traffic through mobile data and is not enabled by PhoneCam.
+
+This fork's automated verification is recorded in [TEST_REPORT.md](TEST_REPORT.md). Physical unplug/replug, Samsung camera behavior, and WebView2 codec support still require hardware validation.
 
 ## 🎛 Camera controls
 

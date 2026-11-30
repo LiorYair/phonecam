@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod vcam;
+mod event_history;
 
 use std::sync::{Arc, Mutex};
 
@@ -13,13 +14,17 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 #[derive(Default)]
+struct PreviewState {
+    channel: Option<Channel<InvokeResponseBody>>,
+    config: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
 struct AppState {
     engine: Mutex<Option<Engine>>,
-    preview: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    preview: Arc<Mutex<PreviewState>>,
     /// Events that arrived before the page subscribed; replayed on `ready`.
-    history: Arc<Mutex<Vec<Value>>>,
-    /// The current stream's codec description, so a preview can start mid-stream.
-    last_config: Arc<Mutex<Option<Vec<u8>>>>,
+    history: Arc<Mutex<event_history::EventHistory>>,
 }
 
 #[derive(Serialize)]
@@ -36,7 +41,7 @@ fn engine(state: &State<AppState>) -> Option<Engine> {
 /// Called by the page once its listeners are in place.
 #[tauri::command]
 fn ready(state: State<AppState>) -> Vec<Value> {
-    state.history.lock().unwrap().clone()
+    state.history.lock().unwrap().snapshot()
 }
 
 #[tauri::command]
@@ -66,10 +71,11 @@ fn test_pattern(state: State<AppState>, on: bool) {
 /// Starts sending encoded video to the page for the live preview.
 #[tauri::command]
 fn start_preview(state: State<AppState>, channel: Channel<InvokeResponseBody>) {
-    if let Some(config) = state.last_config.lock().unwrap().clone() {
+    let mut preview = state.preview.lock().unwrap();
+    if let Some(config) = preview.config.clone() {
         let _ = channel.send(InvokeResponseBody::Raw(config));
     }
-    *state.preview.lock().unwrap() = Some(channel);
+    preview.channel = Some(channel);
     if let Some(e) = engine(&state) {
         e.set_preview(true);
     }
@@ -77,7 +83,7 @@ fn start_preview(state: State<AppState>, channel: Channel<InvokeResponseBody>) {
 
 #[tauri::command]
 fn stop_preview(state: State<AppState>) {
-    *state.preview.lock().unwrap() = None;
+    state.preview.lock().unwrap().channel = None;
     if let Some(e) = engine(&state) {
         e.set_preview(false);
     }
@@ -266,31 +272,25 @@ fn start_engine(app: &AppHandle) {
     let log = std::env::var_os("PHONECAM_LOG").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let log = Mutex::new(log);
     let events = Arc::new(move |event: Value| {
+        // Keep snapshot publication and event emission ordered across threads.
+        let mut history = history.lock().unwrap();
+        let event = history.push(event);
         if let Some(f) = log.lock().unwrap().as_mut() {
             use std::io::Write;
             let _ = writeln!(f, "{event}");
         }
-        {
-            // Keep what a freshly opened page needs to draw the current state.
-            let mut h = history.lock().unwrap();
-            if matches!(event.get("event").and_then(Value::as_str), Some("stats" | "state" | "status")) {
-                h.retain(|e| e.get("event") != event.get("event"));
-            }
-            h.push(event.clone());
-            if h.len() > 64 {
-                h.remove(0);
-            }
-        }
         let _ = handle.emit("engine", event);
     });
     let preview = state.preview.clone();
-    let last_config = state.last_config.clone();
     let video = Arc::new(move |packet: VideoPacket| {
         let bytes = encode_packet(&packet);
+        // Atomically replay/subscribe so CONFIG cannot be lost between the
+        // cached config read and installation of a new preview channel.
+        let mut preview = preview.lock().unwrap();
         if matches!(packet, VideoPacket::Config { .. }) {
-            *last_config.lock().unwrap() = Some(bytes.clone());
+            preview.config = Some(bytes.clone());
         }
-        if let Some(channel) = preview.lock().unwrap().as_ref() {
+        if let Some(channel) = preview.channel.as_ref() {
             let _ = channel.send(InvokeResponseBody::Raw(bytes));
         }
     });
@@ -391,6 +391,13 @@ fn main() {
                 let _ = window.emit("hidden", ());
             }
         })
-        .run(tauri::generate_context!())
-        .expect("PhoneCam failed to start");
+        .build(tauri::generate_context!())
+        .expect("PhoneCam failed to start")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(engine) = app.state::<AppState>().engine.lock().unwrap().as_ref() {
+                    engine.shutdown();
+                }
+            }
+        });
 }

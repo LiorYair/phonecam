@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { createStartupEventReplay } from "./previewProtocol";
 
 export type Mode = { width: number; height: number; fps: number; highSpeed: boolean };
 
@@ -81,6 +82,13 @@ class EngineStore {
   thermal = $state(0);
   throttled = $state(false);
   phoneError = $state<string | null>(null);
+  controlError = $state<string | null>(null);
+  transport = $state<"usb" | "wifi" | "local" | null>(null);
+  usb = $state<{
+    state: "missing" | "searching" | "unauthorized" | "offline" | "ready" | "error";
+    message?: string;
+    address?: string;
+  }>({ state: "missing" });
   /** Where phones can dial this PC (`address` is null when the PC has no network). */
   listening = $state<{ address: string | null; port: number; error?: string } | null>(null);
   /** A new phone that dialled in and waits to be allowed. */
@@ -91,6 +99,7 @@ class EngineStore {
   private heldUntil = new Map<string, number>();
   private pending: Partial<Settings> = {};
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private startPromise: Promise<void> | null = null;
 
   lens = $derived(this.lenses.find((l) => l.id === this.settings?.lensId) ?? null);
   mode = $derived(
@@ -99,9 +108,22 @@ class EngineStore {
   );
 
   async start() {
-    await listen<Record<string, unknown>>("engine", (e) => this.handle(e.payload));
-    const history = await invoke<Record<string, unknown>[]>("ready");
-    history.forEach((e) => this.handle(e));
+    if (this.startPromise) return this.startPromise;
+    this.startPromise = (async () => {
+      const replay = createStartupEventReplay((event) => this.handle(event));
+      try {
+        await listen<Record<string, unknown>>("engine", (e) => {
+          replay.receive(e.payload);
+        });
+        const history = await invoke<Record<string, unknown>[]>("ready");
+        replay.replay(history);
+      } catch (e) {
+        replay.replay([]);
+        this.phase = "error";
+        this.error = `Could not initialize PhoneCam: ${String(e)}`;
+      }
+    })();
+    return this.startPromise;
   }
 
   /** Changes camera settings on the phone. Rapid calls (slider drags) are coalesced. */
@@ -110,18 +132,23 @@ class EngineStore {
     const now = performance.now();
     for (const key of Object.keys(change)) this.heldUntil.set(key, now + 1200);
     this.settings = { ...this.settings, ...change };
+    this.controlError = null;
     Object.assign(this.pending, change);
     if (this.flushTimer) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       const set = this.pending;
       this.pending = {};
-      invoke("control", { set });
+      void invoke<boolean | void>("control", { set }).then((ok) => {
+        if (ok === false) this.controlError = "Could not send the camera setting change. Reconnect and try again.";
+      }).catch((e) => {
+        this.controlError = `Could not change camera settings: ${String(e)}`;
+      });
     }, 40);
   }
 
   connect(address: string | null) {
-    return invoke("connect", { address });
+    return this.invokeAction("connect", { address });
   }
 
   async registerSystem() {
@@ -138,7 +165,7 @@ class EngineStore {
 
   /** Drops the current connection and connects again, to the same pinned address if any. */
   reconnect() {
-    return invoke("reconnect");
+    return this.invokeAction("reconnect").catch(() => false);
   }
 
   approve(ok: boolean) {
@@ -152,7 +179,56 @@ class EngineStore {
 
   toggleTestPattern() {
     this.testPattern = !this.testPattern;
-    invoke("test_pattern", { on: this.testPattern });
+    void invoke<boolean | void>("test_pattern", { on: this.testPattern }).then((ok) => {
+      if (ok === false) this.controlError = "The test pattern change was not accepted.";
+    }).catch((e) => {
+      this.controlError = `Could not change the test pattern: ${String(e)}`;
+    });
+  }
+
+  private async invokeAction(command: string, args?: Record<string, unknown>) {
+    this.controlError = null;
+    try {
+      const result = await invoke<boolean | void>(command, args);
+      if (result === false) {
+        const action = command === "reconnect" ? "reconnect" : "connect";
+        this.controlError = `PhoneCam could not ${action}.`;
+        throw new Error(this.controlError);
+      }
+      return result;
+    } catch (e) {
+      if (!this.controlError) {
+        const action = command === "reconnect" ? "reconnect" : "connect";
+        this.controlError = `PhoneCam could not ${action}: ${String(e)}`;
+      }
+      throw e;
+    }
+  }
+
+  private clearConnection() {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+    this.pending = {};
+    this.heldUntil.clear();
+    this.settings = null;
+    this.lenses = [];
+    this.live = null;
+    this.stats = null;
+    this.phoneFps = 0;
+    this.dropped = 0;
+    this.encoder = "";
+    this.decoder = "";
+    this.thermal = 0;
+    this.throttled = false;
+    this.phoneError = null;
+    this.device = null;
+    this.android = null;
+    this.pairingCode = null;
+    this.pairingMismatch = false;
+    this.approval = null;
+    this.address = null;
+    this.transport = null;
+    this.controlError = null;
   }
 
   private handle(e: Record<string, any>) {
@@ -178,17 +254,23 @@ class EngineStore {
       case "listening":
         this.listening = { address: e.address, port: e.port, error: e.error };
         break;
+      case "usb":
+        if (["missing", "searching", "unauthorized", "offline", "ready", "error"].includes(e.state)) {
+          this.usb = { state: e.state, message: e.message, address: e.address };
+        }
+        break;
       case "connected":
         this.phase = "live";
         this.error = null;
+        this.controlError = null;
         this.pairingCode = null;
         this.approval = null;
         this.address = e.address;
+        this.transport = ["usb", "wifi", "local"].includes(e.transport) ? e.transport : null;
         break;
       case "disconnected":
-        this.approval = null;
+        this.clearConnection();
         this.phase = "searching";
-        this.stats = null;
         this.error = e.reason && !String(e.reason).startsWith("Phone not found") ? e.reason : null;
         break;
       case "hello":

@@ -2,7 +2,9 @@
 
 [← Back to Roadmap](../../ROADMAP.md)
 
-**Status:** planned, not started. **Goal:** when the phone is plugged into the PC with a cable, PhoneCam uses the cable on its own, ahead of Wi-Fi, with no addresses to type.
+**Status in this fork:** implemented, awaiting physical-device acceptance checks. See [verification](../../TEST_REPORT.md). **Goal:** when the phone is plugged into the PC with a cable, PhoneCam uses the cable on its own, ahead of Wi-Fi, with no addresses to type.
+
+The implementation uses installed ADB, a background monitor, a serial-targeted dynamically allocated forwarding port, and a validated PhoneCam TLS connection handed to the receiver. The original design notes below describe the upstream gap and proposed approaches; the README documents the implemented flow. No ADB binaries are redistributed and tethering settings are not changed.
 
 ## Why
 
@@ -13,7 +15,7 @@ A cable is the most reliable way to stream:
 - **No network setup.** It works whatever routers, NAT or firewalls sit between the phone and the PC (see the phone-dials-PC work for how much those got in the way).
 - **The phone charges** while it streams.
 
-## What exists today
+## Upstream baseline before this implementation
 
 | Piece | State |
 |:--|:--|
